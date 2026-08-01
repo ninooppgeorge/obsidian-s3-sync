@@ -1,0 +1,10 @@
+node_modules/
+
+# Build output. Published as release assets by CI, not committed.
+main.js
+*.js.map
+
+data.json
+
+.DS_Store
+Thumbs.db
