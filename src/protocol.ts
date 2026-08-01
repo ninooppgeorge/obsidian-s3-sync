@@ -61,8 +61,3 @@ export interface ConflictResponse {
   /** The server's current rev, which the client should now treat as the base. */
   currentRev: string;
 }
-
-export interface ErrorResponse {
-  error: string;
-  message?: string;
-}

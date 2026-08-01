@@ -7,6 +7,9 @@ import {
 } from './settings';
 import { SyncEngine, type SyncResult } from './sync';
 
+/** What caused a sync to run. Affects only how loudly the result is reported. */
+type SyncTrigger = 'manual' | 'timer' | 'focus' | 'startup';
+
 /** Wait this long after startup before the first sync, so launch stays fast. */
 const STARTUP_DELAY_MS = 4000;
 
@@ -133,7 +136,7 @@ export default class S3SyncPlugin extends Plugin {
    * attention. The guard means overlapping triggers cannot run two syncs at
    * once and race each other's writes.
    */
-  async runSync(trigger: 'manual' | 'timer' | 'focus' | 'startup'): Promise<void> {
+  async runSync(trigger: SyncTrigger): Promise<void> {
     if (this.syncing) {
       if (trigger === 'manual') this.notifyUser('Sync already in progress.');
       return;
@@ -174,10 +177,7 @@ export default class S3SyncPlugin extends Plugin {
     }
   }
 
-  private report(
-    result: SyncResult,
-    trigger: 'manual' | 'timer' | 'focus' | 'startup',
-  ): void {
+  private report(result: SyncResult, trigger: SyncTrigger): void {
     const changed =
       result.pulled + result.pushed + result.deletedLocal + result.deletedRemote;
 

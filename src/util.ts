@@ -1,32 +1,18 @@
+import { arrayBufferToBase64, arrayBufferToHex, base64ToArrayBuffer } from 'obsidian';
+
 /**
  * Helpers that must work identically on desktop and mobile.
  *
- * Nothing here may touch Node APIs: `Buffer` and `crypto` do not exist in
- * Obsidian's mobile runtime. Everything below uses Web APIs only.
+ * Nothing here may touch Node APIs: `Buffer` and the `crypto` module do not
+ * exist in Obsidian's mobile runtime. Encoding goes through Obsidian's own
+ * helpers, which are part of its cross-platform API.
  */
 
 /** Encode raw bytes as base64. */
-export function toBase64(bytes: ArrayBuffer): string {
-  const arr = new Uint8Array(bytes);
-  // Chunked to avoid blowing the argument limit of String.fromCharCode on
-  // large attachments, which would throw for files over a few hundred KB.
-  const CHUNK = 0x8000;
-  let binary = '';
-  for (let i = 0; i < arr.length; i += CHUNK) {
-    binary += String.fromCharCode(...arr.subarray(i, i + CHUNK));
-  }
-  return btoa(binary);
-}
+export const toBase64 = arrayBufferToBase64;
 
 /** Decode base64 back to raw bytes. */
-export function fromBase64(b64: string): ArrayBuffer {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer;
-}
+export const fromBase64 = base64ToArrayBuffer;
 
 /**
  * SHA-256 of the given bytes, hex encoded.
@@ -36,13 +22,9 @@ export function fromBase64(b64: string): ArrayBuffer {
  * server's rev, so the algorithm is a local implementation detail.
  */
 export async function sha256(bytes: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  const arr = new Uint8Array(digest);
-  let hex = '';
-  for (let i = 0; i < arr.length; i++) {
-    hex += arr[i].toString(16).padStart(2, '0');
-  }
-  return hex;
+  // `crypto.subtle` is the Web Crypto API, present on desktop and mobile —
+  // not Node's crypto module.
+  return arrayBufferToHex(await crypto.subtle.digest('SHA-256', bytes));
 }
 
 /**

@@ -1,6 +1,6 @@
 import type { Vault } from 'obsidian';
 import { ConflictError, SyncApi } from './api';
-import type { ManifestEntry } from './protocol';
+import type { FileResponse, ManifestEntry } from './protocol';
 import type { FileState, S3SyncSettings } from './settings';
 import { conflictPath, fromBase64, isExcluded, sha256, toBase64 } from './util';
 
@@ -13,12 +13,22 @@ export interface SyncResult {
   errors: string[];
 }
 
-/** What the local vault looks like right now. */
+/**
+ * What the local vault looks like right now.
+ *
+ * Deliberately holds no content: a vault with large attachments would put
+ * hundreds of megabytes resident on a phone if every file's bytes were kept
+ * for the duration of a sync. Content is re-read on demand for the few files
+ * that actually need uploading.
+ */
 interface LocalFile {
   path: string;
   hash: string;
-  data: ArrayBuffer;
 }
+
+/** Files uploaded concurrently. Enough to hide mobile latency, few enough
+ * not to swamp the radio or hold many file buffers at once. */
+const CONCURRENCY = 4;
 
 type Logger = (message: string) => void;
 
@@ -62,18 +72,38 @@ export class SyncEngine {
     }
 
     const lastSync = this.settings.fileState;
-    const paths = new Set<string>([...local.keys(), ...remote.keys()]);
+    const paths = [...new Set<string>([...local.keys(), ...remote.keys()])];
 
-    for (const path of paths) {
-      try {
-        await this.syncOne(path, local.get(path), remote.get(path), lastSync[path], result);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        this.log(`error on ${path}: ${message}`);
-        result.errors.push(`${path}: ${message}`);
+    // Work a few files at a time. Sync is latency-bound on mobile, so serial
+    // round-trips dominate wall-clock on a large change set. Each worker
+    // takes a distinct path and every path owns its own fileState key, so
+    // concurrent workers never touch the same state. A failing file records
+    // its error and never rejects, so one bad file cannot abort the sync.
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < paths.length) {
+        const path = paths[next++];
+        try {
+          await this.syncOne(
+            path,
+            local.get(path),
+            remote.get(path),
+            lastSync[path],
+            result,
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.log(`error on ${path}: ${message}`);
+          result.errors.push(`${path}: ${message}`);
+        }
       }
-    }
+    };
 
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, paths.length) }, worker),
+    );
+
+    // Persist once, after every worker has drained.
     await this.saveSettings();
     return result;
   }
@@ -99,7 +129,7 @@ export class SyncEngine {
       if (!localChanged && !remoteChanged) return;
 
       if (localChanged && !remoteChanged) {
-        await this.push(path, local, base?.rev ?? remote.rev, result);
+        await this.push(path, base?.rev ?? remote.rev, result);
         return;
       }
 
@@ -117,7 +147,14 @@ export class SyncEngine {
         return;
       }
 
-      await this.resolveConflict(path, local, remoteFile.rev, result);
+      // Hand the fetched file on, so resolving costs no second download.
+      await this.resolveConflict(
+        path,
+        local.hash,
+        result,
+        undefined,
+        remoteFile,
+      );
       return;
     }
 
@@ -128,7 +165,7 @@ export class SyncEngine {
         // device deleted it. Honour the delete unless we also edited it.
         if (localChanged) {
           // Deleted remotely but edited here — keep our copy by re-creating it.
-          await this.push(path, local, null, result);
+          await this.push(path, null, result);
         } else {
           await this.vault.adapter.remove(path);
           delete this.settings.fileState[path];
@@ -137,7 +174,7 @@ export class SyncEngine {
         }
       } else {
         // New here, never seen by the server.
-        await this.push(path, local, null, result);
+        await this.push(path, null, result);
       }
       return;
     }
@@ -183,21 +220,34 @@ export class SyncEngine {
     this.log(`pulled: ${path}`);
   }
 
+  /**
+   * Upload the local file, conditional on `baseRev`.
+   *
+   * Takes no LocalFile: content and hash are both derived here at push time
+   * from a fresh read, so the caller need only say which path to send.
+   */
   private async push(
     path: string,
-    local: LocalFile,
     baseRev: string | null,
     result: SyncResult,
   ): Promise<void> {
+    // Read at push time rather than holding every file's bytes for the whole
+    // sync. Re-hash rather than trusting the hash from the scan: the file may
+    // have been edited in between, and uploading content under a stale hash
+    // would record sync state that does not match what was sent.
+    const data = await this.vault.adapter.readBinary(path);
+    const hash = await sha256(data);
+
     try {
-      const res = await this.api.putFile(path, baseRev, toBase64(local.data));
-      this.settings.fileState[path] = { hash: local.hash, rev: res.rev };
+      const res = await this.api.putFile(path, baseRev, toBase64(data));
+      this.settings.fileState[path] = { hash, rev: res.rev };
       result.pushed++;
       this.log(`pushed: ${path}`);
     } catch (err) {
       if (err instanceof ConflictError) {
-        // The server moved between our manifest read and this write.
-        await this.resolveConflict(path, local, err.currentRev, result);
+        // The server moved between our manifest read and this write. The
+        // bytes are already in hand, so only the server's copy is fetched.
+        await this.resolveConflict(path, hash, result, data);
         return;
       }
       throw err;
@@ -215,29 +265,36 @@ export class SyncEngine {
    */
   private async resolveConflict(
     path: string,
-    local: LocalFile,
-    currentRev: string,
+    localHash: string,
     result: SyncResult,
+    localData?: ArrayBuffer,
+    serverFile?: FileResponse,
   ): Promise<void> {
+    // Both may already be in hand depending on which path detected the
+    // conflict. Fetch only what is missing, so no file is downloaded or read
+    // twice for a single conflict.
+    const localBytes =
+      localData ?? (await this.vault.adapter.readBinary(path));
+    const server = serverFile ?? (await this.api.getFile(path));
+    const serverBytes = fromBase64(server.content);
+
     const copyPath = conflictPath(path, this.settings.deviceName, new Date());
 
     await this.ensureParentFolder(copyPath);
-    await this.vault.adapter.writeBinary(copyPath, local.data);
+    await this.vault.adapter.writeBinary(copyPath, localBytes);
 
     // Adopt the server's version at the canonical path.
-    const serverFile = await this.api.getFile(path);
-    const serverBytes = fromBase64(serverFile.content);
     await this.vault.adapter.writeBinary(path, serverBytes);
     this.settings.fileState[path] = {
       hash: await sha256(serverBytes),
-      rev: serverFile.rev,
+      rev: server.rev,
     };
 
     // Push the conflict copy so the divergence is visible everywhere, not
     // just on the device that happened to lose.
     try {
-      const res = await this.api.putFile(copyPath, null, toBase64(local.data));
-      this.settings.fileState[copyPath] = { hash: local.hash, rev: res.rev };
+      const res = await this.api.putFile(copyPath, null, toBase64(localBytes));
+      this.settings.fileState[copyPath] = { hash: localHash, rev: res.rev };
     } catch (err) {
       // If the copy cannot be pushed it still exists locally and will be
       // picked up on the next sync, so this is not fatal.
@@ -246,7 +303,9 @@ export class SyncEngine {
 
     result.conflicts.push(copyPath);
     result.pulled++;
-    this.log(`conflict on ${path}, kept your version as ${copyPath} (server rev ${currentRev})`);
+    this.log(
+      `conflict on ${path}, kept your version as ${copyPath} (server rev ${server.rev})`,
+    );
   }
 
   /** Create any missing parent folders for a path. */
@@ -259,7 +318,12 @@ export class SyncEngine {
     await this.vault.adapter.mkdir(dir);
   }
 
-  /** Read every syncable file in the vault, with its content hash. */
+  /**
+   * Hash every syncable file in the vault.
+   *
+   * Each file's bytes are read, hashed, and immediately released, so peak
+   * memory is one file rather than the whole vault.
+   */
   private async readLocalFiles(): Promise<Map<string, LocalFile>> {
     const files = new Map<string, LocalFile>();
 
@@ -271,7 +335,7 @@ export class SyncEngine {
       if (isExcluded(path, this.settings.excludePatterns)) continue;
 
       const data = await this.vault.adapter.readBinary(path);
-      files.set(path, { path, hash: await sha256(data), data });
+      files.set(path, { path, hash: await sha256(data) });
     }
 
     return files;
