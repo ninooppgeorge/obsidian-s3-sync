@@ -8,11 +8,22 @@ import { arrayBufferToBase64, arrayBufferToHex, base64ToArrayBuffer } from 'obsi
  * helpers, which are part of its cross-platform API.
  */
 
-/** Encode raw bytes as base64. */
-export const toBase64 = arrayBufferToBase64;
+/**
+ * Encode raw bytes as base64.
+ *
+ * Delegates to Obsidian rather than a local `btoa` loop. A naive
+ * implementation passes the whole buffer through `String.fromCharCode(...)`,
+ * which exceeds the JS argument limit and throws on attachments over a few
+ * hundred KB; Obsidian's helper handles large buffers correctly.
+ */
+export function toBase64(bytes: ArrayBuffer): string {
+  return arrayBufferToBase64(bytes);
+}
 
-/** Decode base64 back to raw bytes. */
-export const fromBase64 = base64ToArrayBuffer;
+/** Decode base64 back to raw bytes. Counterpart to {@link toBase64}. */
+export function fromBase64(b64: string): ArrayBuffer {
+  return base64ToArrayBuffer(b64);
+}
 
 /**
  * SHA-256 of the given bytes, hex encoded.

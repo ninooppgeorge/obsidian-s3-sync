@@ -148,13 +148,7 @@ export class SyncEngine {
       }
 
       // Hand the fetched file on, so resolving costs no second download.
-      await this.resolveConflict(
-        path,
-        local.hash,
-        result,
-        undefined,
-        remoteFile,
-      );
+      await this.resolveConflict(path, result, undefined, remoteFile);
       return;
     }
 
@@ -235,6 +229,15 @@ export class SyncEngine {
     // sync. Re-hash rather than trusting the hash from the scan: the file may
     // have been edited in between, and uploading content under a stale hash
     // would record sync state that does not match what was sent.
+    //
+    // The file may also be gone — deleted or renamed since the scan. That is
+    // an ordinary thing for a user to do, not a sync failure: skip it and let
+    // the next sync see the deletion and propagate it properly.
+    if (!(await this.vault.adapter.exists(path))) {
+      this.log(`skipped, no longer present: ${path}`);
+      return;
+    }
+
     const data = await this.vault.adapter.readBinary(path);
     const hash = await sha256(data);
 
@@ -247,7 +250,7 @@ export class SyncEngine {
       if (err instanceof ConflictError) {
         // The server moved between our manifest read and this write. The
         // bytes are already in hand, so only the server's copy is fetched.
-        await this.resolveConflict(path, hash, result, data);
+        await this.resolveConflict(path, result, data);
         return;
       }
       throw err;
@@ -265,7 +268,6 @@ export class SyncEngine {
    */
   private async resolveConflict(
     path: string,
-    localHash: string,
     result: SyncResult,
     localData?: ArrayBuffer,
     serverFile?: FileResponse,
@@ -275,6 +277,11 @@ export class SyncEngine {
     // twice for a single conflict.
     const localBytes =
       localData ?? (await this.vault.adapter.readBinary(path));
+    // Hash the bytes actually being written, never a hash captured earlier.
+    // A scan-time hash goes stale the moment the file is edited again, and
+    // recording it against different content would make the next sync see a
+    // phantom local edit and conflict the file with itself.
+    const localHash = await sha256(localBytes);
     const server = serverFile ?? (await this.api.getFile(path));
     const serverBytes = fromBase64(server.content);
 
@@ -308,14 +315,28 @@ export class SyncEngine {
     );
   }
 
-  /** Create any missing parent folders for a path. */
+  /**
+   * Create any missing parent folders for a path.
+   *
+   * Checking `exists` and then calling `mkdir` is not atomic, and workers run
+   * concurrently — two files landing in the same new folder can both see it
+   * missing and both try to create it. Attempt the create and treat an
+   * already-exists rejection as success, which is the outcome either way.
+   */
   private async ensureParentFolder(path: string): Promise<void> {
     const lastSlash = path.lastIndexOf('/');
     if (lastSlash === -1) return;
     const dir = path.slice(0, lastSlash);
     if (!dir) return;
     if (await this.vault.adapter.exists(dir)) return;
-    await this.vault.adapter.mkdir(dir);
+
+    try {
+      await this.vault.adapter.mkdir(dir);
+    } catch (err) {
+      // Someone else created it in the meantime. Anything else is real.
+      if (await this.vault.adapter.exists(dir)) return;
+      throw err;
+    }
   }
 
   /**
