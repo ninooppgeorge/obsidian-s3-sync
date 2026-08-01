@@ -1,2 +1,5 @@
-/* Reserved for future UI. The file must exist because the release workflow
-   and BRAT both expect it alongside main.js and manifest.json. */
+/* Applied to a settings input whose value is rejected, so the problem shows
+   while typing rather than as an error on the next sync. */
+.s3-sync-invalid {
+  border-color: var(--text-error);
+}

@@ -6,6 +6,25 @@
  * are copied rather than shared through a package. Change one, change the other.
  */
 
+/**
+ * Header carrying the vault identifier on every request.
+ *
+ * One bucket holds many vaults, each under its own key prefix. The server
+ * derives that prefix from this header, so a request can only ever address
+ * the vault it names — there is no operation that spans vaults.
+ */
+export const VAULT_HEADER = 'x-vault-id';
+
+/**
+ * Constraints on a vault identifier.
+ *
+ * Deliberately narrow, because the value becomes part of an S3 key prefix:
+ * anything that could alter path structure — slashes, dots, control
+ * characters — is rejected rather than escaped. Lowercase only, so two
+ * vaults cannot differ solely by case and read as identical to a human.
+ */
+export const VAULT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
 /** One file as the server sees it. */
 export interface ManifestEntry {
   /** Vault-relative POSIX path, e.g. "notes/daily/2026-08-01.md". */

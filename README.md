@@ -44,15 +44,33 @@ which handles GitHub-hosted plugins on desktop and mobile alike.
 4. Open its settings and fill in:
    - **API URL** — the `ApiUrl` from your `cdk deploy`
    - **API token** — the token you put in SSM
+   - **Vault ID** — which vault in the bucket this syncs with; `default` is fine
+     for your first one
    - **Device name** — `windows`, `ipad`, `phone`; used to label conflict copies
 5. Hit **Test** to confirm it connects
 
 Repeat on each device. Deploy the backend first — see the infra repo.
 
+## Multiple vaults
+
+One backend serves as many vaults as you like. Give each Obsidian vault a
+different **Vault ID** and they stay completely separate — the server stores
+each under its own key prefix and no request can reach across them. Nothing to
+deploy for a second vault; just pick a new ID.
+
+Every device holding the same notes must use the same ID. A different ID is a
+different vault, not a different view of the same one.
+
+The plugin records which ID it synced with and refuses to sync if you later
+change it, because pointing an already-synced vault at a different one would
+pull in that vault's notes and merge the two across every device. If you
+genuinely want to rebind, use **Reset sync state** first.
+
 ## Settings
 
 | Setting | Default | Notes |
 | --- | --- | --- |
+| Vault ID | `default` | Which vault in the bucket this syncs with |
 | Sync automatically | on | Sync on a timer while Obsidian is open |
 | Sync interval | 5 min | |
 | Sync when app regains focus | on | Catches edits made elsewhere while closed; debounced to once a minute |

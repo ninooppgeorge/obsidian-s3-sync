@@ -1,9 +1,10 @@
 import { requestUrl, type RequestUrlResponse } from 'obsidian';
-import type {
-  ConflictResponse,
-  FileResponse,
-  ManifestResponse,
-  PutFileResponse,
+import {
+  VAULT_HEADER,
+  type ConflictResponse,
+  type FileResponse,
+  type ManifestResponse,
+  type PutFileResponse,
 } from './protocol';
 
 /**
@@ -41,6 +42,7 @@ export class SyncApi {
   constructor(
     private readonly baseUrl: string,
     private readonly token: string,
+    private readonly vaultId: string,
   ) {}
 
   private async request(
@@ -53,6 +55,9 @@ export class SyncApi {
       method,
       headers: {
         authorization: `Bearer ${this.token}`,
+        // Scopes every request to one vault. Set here rather than at each
+        // call site so no request can be made without it.
+        [VAULT_HEADER]: this.vaultId,
         ...(body ? { 'content-type': 'application/json' } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,

@@ -1,11 +1,29 @@
 import { App, PluginSettingTab, Setting } from 'obsidian';
 import type S3SyncPlugin from './main';
+import { VAULT_ID_PATTERN } from './protocol';
 
 export interface S3SyncSettings {
   /** Base URL of the API, e.g. https://abc123.execute-api.ap-south-1.amazonaws.com */
   apiUrl: string;
   /** Bearer token for the API. */
   apiToken: string;
+  /**
+   * Which vault in the bucket this Obsidian vault syncs with.
+   *
+   * One backend holds many vaults, each under its own key prefix, so this is
+   * what keeps them apart. Every device syncing the same notes must use the
+   * same value.
+   */
+  vaultId: string;
+  /**
+   * The vaultId this local state was built against.
+   *
+   * Recorded on the first successful sync and compared before every later
+   * one. Changing the vaultId of an already-synced vault would make the whole
+   * remote look new and merge two vaults together, so it is refused rather
+   * than obeyed. Reset sync state to deliberately rebind.
+   */
+  boundVaultId: string;
   /**
    * Label for this device, used to name conflict copies so you can tell
    * which device produced the losing edit.
@@ -42,6 +60,8 @@ export interface FileState {
 export const DEFAULT_SETTINGS: S3SyncSettings = {
   apiUrl: '',
   apiToken: '',
+  vaultId: 'default',
+  boundVaultId: '',
   deviceName: '',
   autoSync: true,
   syncIntervalMinutes: 5,
@@ -100,6 +120,30 @@ export class S3SyncSettingTab extends PluginSettingTab {
           });
         text.inputEl.type = 'password';
       });
+
+    new Setting(containerEl)
+      .setName('Vault ID')
+      .setDesc(
+        'Which vault in the bucket this syncs with. Every device holding these ' +
+          'same notes must use the same value; a different value is a different, ' +
+          'separate vault. Lowercase letters, digits, dashes and underscores.',
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder('default')
+          .setValue(this.plugin.settings.vaultId)
+          .onChange(async (value) => {
+            const next = value.trim();
+            // Surface a bad id here rather than as a 400 on the next sync.
+            if (next && !VAULT_ID_PATTERN.test(next)) {
+              text.inputEl.addClass('s3-sync-invalid');
+              return;
+            }
+            text.inputEl.removeClass('s3-sync-invalid');
+            this.plugin.settings.vaultId = next;
+            await this.plugin.saveSettings();
+          }),
+      );
 
     new Setting(containerEl)
       .setName('Device name')
@@ -207,7 +251,8 @@ export class S3SyncSettingTab extends PluginSettingTab {
       .setDesc(
         'Forget what was synced last time. The next sync re-compares everything ' +
           'and treats any difference as a conflict rather than guessing. ' +
-          'Use this if sync state looks wrong.',
+          'Use this if sync state looks wrong, or to deliberately point this ' +
+          'vault at a different Vault ID.',
       )
       .addButton((btn) =>
         btn
@@ -215,6 +260,9 @@ export class S3SyncSettingTab extends PluginSettingTab {
           .setWarning()
           .onClick(async () => {
             this.plugin.settings.fileState = {};
+            // Also release the vault binding: resetting state is exactly when
+            // rebinding to a different vault is intended.
+            this.plugin.settings.boundVaultId = '';
             await this.plugin.saveSettings();
             this.plugin.notifyUser('Sync state reset.');
           }),

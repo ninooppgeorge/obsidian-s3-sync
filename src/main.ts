@@ -109,18 +109,48 @@ export default class S3SyncPlugin extends Plugin {
   }
 
   private configured(): boolean {
-    return Boolean(this.settings.apiUrl && this.settings.apiToken);
+    return Boolean(
+      this.settings.apiUrl && this.settings.apiToken && this.settings.vaultId,
+    );
+  }
+
+  /**
+   * Refuse to sync if this vault's local state was built against a different
+   * vault ID.
+   *
+   * Local state records what each file looked like at the last sync. Point it
+   * at a different remote vault and every one of that vault's notes reads as
+   * new, so both vaults pull each other's contents and merge — across every
+   * device, within a couple of syncs. Nothing is destroyed, but untangling it
+   * by hand is miserable, so a mismatch stops rather than proceeds.
+   *
+   * Returns an error message, or null when it is safe to sync.
+   */
+  private vaultBindingError(): string | null {
+    const { vaultId, boundVaultId } = this.settings;
+    if (!boundVaultId || boundVaultId === vaultId) return null;
+    return (
+      `This vault is synced with "${boundVaultId}" but the Vault ID is now ` +
+      `"${vaultId}". Syncing would merge two vaults together. Change it back, ` +
+      `or use Reset sync state to deliberately rebind.`
+    );
   }
 
   async testConnection(): Promise<void> {
     if (!this.configured()) {
-      this.notifyUser('Set the API URL and token first.');
+      this.notifyUser('Set the API URL, token and vault ID first.');
       return;
     }
     try {
-      const api = new SyncApi(this.settings.apiUrl, this.settings.apiToken);
+      const api = new SyncApi(
+        this.settings.apiUrl,
+        this.settings.apiToken,
+        this.settings.vaultId,
+      );
       const count = await api.ping();
-      this.notifyUser(`Connected. ${count} file(s) in the bucket.`);
+      this.notifyUser(
+        `Connected. ${count} file(s) in vault "${this.settings.vaultId}".`,
+      );
     } catch (err) {
       this.notifyUser(
         `Connection failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -144,8 +174,17 @@ export default class S3SyncPlugin extends Plugin {
 
     if (!this.configured()) {
       if (trigger === 'manual') {
-        this.notifyUser('Set the API URL and token in settings first.');
+        this.notifyUser('Set the API URL, token and vault ID in settings first.');
       }
+      return;
+    }
+
+    // Always surface a binding mismatch, whatever the trigger: silently not
+    // syncing is how people lose work, and this one is user-fixable.
+    const bindingError = this.vaultBindingError();
+    if (bindingError) {
+      this.setStatus('vault mismatch');
+      this.notifyUser(bindingError);
       return;
     }
 
@@ -153,7 +192,11 @@ export default class S3SyncPlugin extends Plugin {
     this.setStatus('syncing…');
 
     try {
-      const api = new SyncApi(this.settings.apiUrl, this.settings.apiToken);
+      const api = new SyncApi(
+        this.settings.apiUrl,
+        this.settings.apiToken,
+        this.settings.vaultId,
+      );
       const engine = new SyncEngine(
         this.app.vault,
         api,
@@ -163,6 +206,14 @@ export default class S3SyncPlugin extends Plugin {
       );
 
       const result = await engine.sync();
+
+      // Claim the binding once a sync has actually succeeded, so local state
+      // and the vault it describes can no longer drift apart unnoticed.
+      if (this.settings.boundVaultId !== this.settings.vaultId) {
+        this.settings.boundVaultId = this.settings.vaultId;
+        await this.saveSettings();
+      }
+
       this.lastSyncAt = Date.now();
       this.report(result, trigger);
     } catch (err) {
